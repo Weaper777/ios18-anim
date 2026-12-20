@@ -80,10 +80,12 @@ public class Main implements IXposedHookLoadPackage {
     private static final String ACT =
             "com.android.systemui.statusbar.notification.row.ActivatableNotificationView";
 
-    /** Duracion de la caida (ms). */
-    private static final long ENTRY_MS = 600L;
-    /** Duracion de la salida (ms): mas rapida que la entrada. */
-    private static final long EXIT_MS = 400L;
+    /** Duracion real de la caida (ms): un poco mas lenta que la salida. */
+    private static final long ENTRY_MS = 380L;
+    /** Duracion real de la salida (ms). */
+    private static final long EXIT_MS = 260L;
+    /** Forma de la curva (s): la medida en iOS 18. Se reproduce mas rapido sin deformarla. */
+    private static final double SHAPE_S = 0.6;
     private static final float FALLBACK_TRAVEL_PX = 450f;
     /** Margen para que la fila arranque totalmente fuera de la pantalla. */
     private static final float EXTRA_PX = 12f;
@@ -96,16 +98,17 @@ public class Main implements IXposedHookLoadPackage {
         return 1.0 - Math.exp(-SPRING_W * t) * (1.0 + (SPRING_W - SPRING_V0) * t);
     }
 
-    private static final double SPRING_END = spring(ENTRY_MS / 1000.0);
+    private static final double SPRING_END = spring(SHAPE_S);
 
     /** Progreso de la entrada (0..1) segun la fraccion de tiempo x (0..1). */
     private static float inCurve(float x) {
         if (x <= 0f) return 0f;
         if (x >= 1f) return 1f;
-        return (float) (spring(x * ENTRY_MS / 1000.0) / SPRING_END);
+        return (float) (spring(x * SHAPE_S) / SPRING_END);
     }
 
-    /** Salida: la curva de entrada al reves (arranca suave, termina rapido). */
+    /** Salida: la curva de entrada al reves (arranca suave, termina rapido). La entrada es esta
+     *  misma curva en sentido contrario, por eso las dos se ven iguales. */
     private static float outCurve(float x) {
         return 1f - inCurve(1f - x);
     }
@@ -535,8 +538,8 @@ cat > "$W/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bayron.ios18anim"
-    android:versionCode="6"
-    android:versionName="6.0">
+    android:versionCode="7"
+    android:versionName="7.0">
     <application android:label="IOS18 Anim">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription"
