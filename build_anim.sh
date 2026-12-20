@@ -69,9 +69,10 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 /**
  * Notificacion emergente (estilo Detallado) con la caida de iOS 18, sin desvanecido.
  *
- * Curva: resorte criticamente amortiguado ajustado a las medidas de un iPhone con iOS 18
- * (grabacion a 30 fps, error < 1%). Se mueve con el reloj de pantalla (Choreographer), asi que
- * la duracion real es la indicada aunque la escala de animaciones del sistema este cambiada.
+ * Curva: resorte criticamente amortiguado ajustado cuadro por cuadro (60 fps) a un iPhone con
+ * iOS 18 (error medio ~3 px sobre ~263 px de recorrido). Sin ensanchado: solo se mueve en Y.
+ * Se mueve con el reloj de pantalla (Choreographer), asi que la duracion real es la indicada
+ * aunque la escala de animaciones del sistema este cambiada.
  */
 public class Main implements IXposedHookLoadPackage {
     private static final String TAG = "IOS18Anim: ";
@@ -79,19 +80,23 @@ public class Main implements IXposedHookLoadPackage {
             "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow";
     private static final String ACT =
             "com.android.systemui.statusbar.notification.row.ActivatableNotificationView";
+    private static final String EOV =
+            "com.android.systemui.statusbar.notification.row.ExpandableOutlineView";
+    private static final String EV =
+            "com.android.systemui.statusbar.notification.row.ExpandableView";
 
     /** Duraciones reales (ms). Se pueden cambiar sin recompilar: ver Tuning.java. */
-    private static long entryMs = 600L;
-    private static long exitMs = 300L;
-    /** Forma de la curva (s): la medida en iOS 18. Se reproduce mas rapido sin deformarla. */
-    private static final double SHAPE_S = 0.6;
+    private static long entryMs = 750L;
+    private static long exitMs = 375L;
+    /** Forma de la curva (s): la medida en iOS 18 (incluye la cola lenta final, ~0,75 s). */
+    private static final double SHAPE_S = 0.75;
     private static final float FALLBACK_TRAVEL_PX = 450f;
     /** Margen para que la fila arranque totalmente fuera de la pantalla. */
-    private static float extraPx = 12f;
+    private static float extraPx = 25f;
 
     // x(t) = 1 - e^(-W t) (1 + (W - V0) t), t en segundos
-    private static final double SPRING_W = 12.5;
-    private static final double SPRING_V0 = 1.0;
+    private static final double SPRING_W = 11.5;
+    private static final double SPRING_V0 = 0.42;
 
     private static double spring(double t) {
         return 1.0 - Math.exp(-SPRING_W * t) * (1.0 + (SPRING_W - SPRING_V0) * t);
@@ -163,6 +168,11 @@ public class Main implements IXposedHookLoadPackage {
     private static View pendingEnd;
     private static long startedAt;
     private static int logged;
+    private static boolean freezeOn = true;   // congelar la altura del banner durante la salida
+    private static int frozenH;               // altura visible que se mantiene durante la salida
+    /** Ultima altura visible conocida de cada fila (la de antes de que SystemUI la contraiga). */
+    private static final java.util.WeakHashMap<View, Integer> LAST_H =
+            new java.util.WeakHashMap<View, Integer>();
     private static final java.util.HashSet<String> FORCED_SEEN = new java.util.HashSet<String>();
 
     /** Duracion que hay que pedir a un animador del sistema para que dure ms reales. */
@@ -195,14 +205,7 @@ public class Main implements IXposedHookLoadPackage {
             entryMs = Tuning.entryMs(c);
             exitMs = Tuning.exitMs(c);
             extraPx = Tuning.extraPx(c);
-        } catch (Throwable ignored) { }
-    }
-
-    /** iOS ensancha el banner (~91% -> 100%) mientras cae; deficit = 1 - escalaX. */
-    private static void setDeficit(View row, float d) {
-        try {
-            row.setPivotX(row.getWidth() / 2f);
-            row.setScaleX(1f - d);
+            freezeOn = Tuning.freeze(c);
         } catch (Throwable ignored) { }
     }
 
@@ -230,7 +233,7 @@ public class Main implements IXposedHookLoadPackage {
             releaseRequested = false;
             offset = 0f;
             hidden = false;
-            setDeficit(r, 0f);
+            frozenH = 0;
             r.setTranslationY(baseTY);
             applyPendingVisibility(r);
         }
@@ -275,7 +278,7 @@ public class Main implements IXposedHookLoadPackage {
                     @Override public void run() {
                         if (linger == lr) {
                             linger = null;
-                            try { setDeficit(lr, 0f); lr.setAlpha(1f); lr.setTranslationY(baseTY); } catch (Throwable ignored) { }
+                            try { lr.setAlpha(1f); lr.setTranslationY(baseTY); } catch (Throwable ignored) { }
                         }
                     }
                 }, 1500L);
@@ -285,6 +288,7 @@ public class Main implements IXposedHookLoadPackage {
             releaseRequested = false;
             offset = 0f;
             hidden = false;
+            frozenH = 0;
             applyPendingVisibility(row);
         }
     }
@@ -333,7 +337,6 @@ public class Main implements IXposedHookLoadPackage {
                     }
                     offset = -(1f - inCurve(x)) * travel;
                     row.setTranslationY(baseTY);
-                    setDeficit(row, (float) (0.09 * Math.exp(-6.2 * x * SHAPE_S)));
                 }
 
                 @Override
@@ -391,6 +394,12 @@ public class Main implements IXposedHookLoadPackage {
             if (old != null) old.cancel();
 
             final float start = f0;
+            if (freezeOn) {
+                Integer lh = LAST_H.get(row);
+                frozenH = lh != null && lh.intValue() > 0 ? lh.intValue() : row.getHeight();
+            } else {
+                frozenH = 0;
+            }
             exiting = true;
             remeasure = false;
             releaseRequested = false;
@@ -404,7 +413,6 @@ public class Main implements IXposedHookLoadPackage {
                     if (active != row || !exiting) return;
                     offset = -(start + (1f - start) * outCurve(x)) * travel;
                     row.setTranslationY(baseTY);
-                    setDeficit(row, 0.09f * (start + (1f - start) * outCurve(x)));
                 }
 
                 @Override
@@ -465,6 +473,49 @@ public class Main implements IXposedHookLoadPackage {
                 }
             }
         };
+    }
+
+    /** Registra la altura visible de la fila y, durante la salida, la mantiene fija. */
+    private static XC_MethodHook heightHook() {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                Object[] ar = p.args;
+                if (ar == null || ar.length < 1 || !(ar[0] instanceof Integer)
+                        || !(p.thisObject instanceof View)) return;
+                View v = (View) p.thisObject;
+                boolean leaving = v == active && exiting;
+                if (leaving) {
+                    if (freezeOn && frozenH > 0) ar[0] = Integer.valueOf(frozenH);
+                } else {
+                    int h = ((Integer) ar[0]).intValue();
+                    if (h > 0) LAST_H.put(v, Integer.valueOf(h));
+                }
+            }
+        };
+    }
+
+    /** Durante la salida no se recorta por abajo (eso es lo que hace "encoger" el banner). */
+    private static XC_MethodHook clipHook() {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                Object[] ar = p.args;
+                if (!freezeOn || ar == null || ar.length < 1 || !(ar[0] instanceof Integer)) return;
+                if (p.thisObject == active && exiting) ar[0] = Integer.valueOf(0);
+            }
+        };
+    }
+
+    private static void hookIfPresent(ClassLoader cl, String cls, String method, XC_MethodHook h) {
+        try {
+            Class<?> c = XposedHelpers.findClass(cls, cl);
+            java.util.Set<?> set = XposedBridge.hookAllMethods(c, method, h);
+            XposedBridge.log(TAG + "altura fija: " + cls.substring(cls.lastIndexOf('.') + 1) + "."
+                    + method + " (" + (set == null ? 0 : set.size()) + ")");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "sin " + cls.substring(cls.lastIndexOf('.') + 1) + "." + method);
+        }
     }
 
     @Override
@@ -620,6 +671,12 @@ public class Main implements IXposedHookLoadPackage {
                 });
             }
 
+            // 7) Salida sin contraer: la altura visible y el recorte inferior quedan fijos
+            for (String cn : new String[] {ROW, ACT, EOV, EV}) {
+                hookIfPresent(lpp.classLoader, cn, "setActualHeight", heightHook());
+                hookIfPresent(lpp.classLoader, cn, "setClipBottomAmount", clipHook());
+            }
+
             XposedBridge.log(TAG + "hooks instalados");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "fallo al instalar hooks: " + t);
@@ -636,19 +693,23 @@ import android.provider.Settings;
 
 /**
  * Ajustes opcionales sin recompilar. En Termux (con root):
- *   su -c "settings put global ios18anim_entry_ms 600"   (duracion de la caida, 150..2000)
- *   su -c "settings put global ios18anim_exit_ms 300"    (duracion de la salida, 100..2000)
- *   su -c "settings put global ios18anim_extra_px 12"    (margen fuera de pantalla, 0..200)
+ *   su -c "settings put global ios18anim_entry_ms 750"   (duracion de la caida, 150..2000)
+ *   su -c "settings put global ios18anim_exit_ms 375"    (duracion de la salida, 100..2000)
+ *   su -c "settings put global ios18anim_extra_px 25"    (margen fuera de pantalla, 0..200)
+ *   su -c "settings put global ios18anim_freeze 1"       (1 = altura fija al salir, 0 = apagar)
  * Para volver a los valores por defecto: su -c "settings delete global <nombre>"
  */
 final class Tuning {
     private Tuning() { }
 
-    static long entryMs(Context c) { return get(c, "ios18anim_entry_ms", 600L, 150L, 2000L); }
+    static long entryMs(Context c) { return get(c, "ios18anim_entry_ms", 750L, 150L, 2000L); }
 
-    static long exitMs(Context c) { return get(c, "ios18anim_exit_ms", 300L, 100L, 2000L); }
+    static long exitMs(Context c) { return get(c, "ios18anim_exit_ms", 375L, 100L, 2000L); }
 
-    static float extraPx(Context c) { return (float) get(c, "ios18anim_extra_px", 12L, 0L, 200L); }
+    static float extraPx(Context c) { return (float) get(c, "ios18anim_extra_px", 25L, 0L, 200L); }
+
+    /** 1 = mantener fija la altura del banner al salir (por defecto), 0 = desactivar. */
+    static boolean freeze(Context c) { return get(c, "ios18anim_freeze", 1L, 0L, 1L) != 0L; }
 
     private static long get(Context c, String key, long def, long min, long max) {
         try {
@@ -668,8 +729,8 @@ cat > "$W/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bayron.ios18anim"
-    android:versionCode="10"
-    android:versionName="10.0">
+    android:versionCode="11"
+    android:versionName="11.0">
     <application android:label="IOS18 Anim">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription"
