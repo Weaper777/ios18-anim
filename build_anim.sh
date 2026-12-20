@@ -173,6 +173,8 @@ public class Main implements IXposedHookLoadPackage {
     private static float restTY = Float.NaN;          // translationY de reposo
     private static float nativeTY;                    // ultimo translationY que pidio SystemUI
     private static float entryProg;                   // progreso (0..1) de nuestra caida
+    private static boolean hfrOn = true;      // pedir la tasa de refresco alta durante la animacion
+    private static boolean hfrLogged;
     private static boolean freezeOn = true;   // congelar la altura del banner durante la salida
     private static int frozenH;               // altura visible que se mantiene durante la salida
     /** Ultima altura visible conocida de cada fila (la de antes de que SystemUI la contraiga). */
@@ -210,6 +212,27 @@ public class Main implements IXposedHookLoadPackage {
         } catch (Throwable ignored) { }
     }
 
+    /** Pide a Android la tasa de refresco alta (120 Hz) mientras dura la animacion y la suelta
+     *  al terminar. Usa reflexion: si el metodo no existe en este Android, no hace nada. */
+    private static void frameRate(View v, boolean high) {
+        if (!hfrOn) return;
+        try {
+            String name = high ? "REQUESTED_FRAME_RATE_CATEGORY_HIGH"
+                    : "REQUESTED_FRAME_RATE_CATEGORY_DEFAULT";
+            float val = View.class.getField(name).getFloat(null);
+            XposedHelpers.callMethod(v, "setRequestedFrameRate", Float.valueOf(val));
+            if (!hfrLogged) {
+                hfrLogged = true;
+                XposedBridge.log(TAG + "tasa de refresco alta solicitada");
+            }
+        } catch (Throwable t) {
+            if (!hfrLogged) {
+                hfrLogged = true;
+                XposedBridge.log(TAG + "sin setRequestedFrameRate: " + t);
+            }
+        }
+    }
+
     private static boolean isInside(View v, View root) {
         View cur = v;
         for (int i = 0; i < 14 && cur != null; i++) {
@@ -235,6 +258,7 @@ public class Main implements IXposedHookLoadPackage {
             exitMs = Tuning.exitMs(c);
             extraPx = Tuning.extraPx(c);
             freezeOn = Tuning.freeze(c);
+            hfrOn = Tuning.hfr(c);
         } catch (Throwable ignored) { }
     }
 
@@ -257,6 +281,7 @@ public class Main implements IXposedHookLoadPackage {
         if (old != null) old.cancel();
         View r = active;
         if (r != null) {
+            frameRate(r, false);
             active = null;
             exiting = false;
             releaseRequested = false;
@@ -298,6 +323,7 @@ public class Main implements IXposedHookLoadPackage {
         }
         if (active == row && exiting && runner == null) {
             // la fila queda invisible y fuera de pantalla un rato (evita que reaparezca encogida)
+            frameRate(row, false);
             linger = row;
             lingerTY = baseTY + offset;
             try { row.setAlpha(0f); row.setTranslationY(lingerTY); } catch (Throwable ignored) { }
@@ -351,6 +377,7 @@ public class Main implements IXposedHookLoadPackage {
             pendingVis = null;
             active = row;
             row.setAlpha(1f);
+            frameRate(row, true);
             row.setTranslationY(baseTY);
 
             final Runner r = new Runner(entryMs) {
@@ -435,6 +462,7 @@ public class Main implements IXposedHookLoadPackage {
             releaseRequested = false;
             active = row;
             offset = -start * travel;
+            frameRate(row, true);
             row.setTranslationY(baseTY);
 
             final Runner r = new Runner(exitMs) {
@@ -737,6 +765,7 @@ import android.provider.Settings;
  *   su -c "settings put global ios18anim_entry_ms 750"   (duracion de la caida, 150..2000)
  *   su -c "settings put global ios18anim_exit_ms 375"    (duracion de la salida, 100..2000)
  *   su -c "settings put global ios18anim_extra_px 25"    (margen fuera de pantalla, 0..200)
+ *   su -c "settings put global ios18anim_hfr 1"          (1 = pedir 120 Hz durante la animacion, 0 = apagar)
  *   su -c "settings put global ios18anim_freeze 1"       (1 = altura fija al salir, 0 = apagar)
  * Para volver a los valores por defecto: su -c "settings delete global <nombre>"
  */
@@ -750,6 +779,8 @@ final class Tuning {
     static float extraPx(Context c) { return (float) get(c, "ios18anim_extra_px", 25L, 0L, 200L); }
 
     /** 1 = mantener fija la altura del banner al salir (por defecto), 0 = desactivar. */
+    static boolean hfr(Context c) { return get(c, "ios18anim_hfr", 1L, 0L, 1L) != 0L; }
+
     static boolean freeze(Context c) { return get(c, "ios18anim_freeze", 1L, 0L, 1L) != 0L; }
 
     private static long get(Context c, String key, long def, long min, long max) {
@@ -770,8 +801,8 @@ cat > "$W/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bayron.ios18anim"
-    android:versionCode="12"
-    android:versionName="12.0">
+    android:versionCode="13"
+    android:versionName="13.0">
     <application android:label="IOS18 Anim">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription"
