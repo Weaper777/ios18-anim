@@ -80,15 +80,14 @@ public class Main implements IXposedHookLoadPackage {
     private static final String ACT =
             "com.android.systemui.statusbar.notification.row.ActivatableNotificationView";
 
-    /** Duracion real de la caida (ms): un poco mas lenta que la salida. */
-    private static final long ENTRY_MS = 380L;
-    /** Duracion real de la salida (ms). */
-    private static final long EXIT_MS = 260L;
+    /** Duraciones reales (ms). Se pueden cambiar sin recompilar: ver Tuning.java. */
+    private static long entryMs = 600L;
+    private static long exitMs = 300L;
     /** Forma de la curva (s): la medida en iOS 18. Se reproduce mas rapido sin deformarla. */
     private static final double SHAPE_S = 0.6;
     private static final float FALLBACK_TRAVEL_PX = 450f;
     /** Margen para que la fila arranque totalmente fuera de la pantalla. */
-    private static final float EXTRA_PX = 12f;
+    private static float extraPx = 12f;
 
     // x(t) = 1 - e^(-W t) (1 + (W - V0) t), t en segundos
     private static final double SPRING_W = 12.4;
@@ -157,6 +156,8 @@ public class Main implements IXposedHookLoadPackage {
     private static boolean releaseRequested;
     private static boolean blurSkipped;
     private static boolean bypass;
+    private static boolean hidden;        // fila ya fuera de pantalla: mantenerla invisible
+    private static Integer pendingVis;    // visibilidad que SystemUI quiso poner durante la salida
     private static View pendingEnd;
     private static long startedAt;
     private static int logged;
@@ -186,6 +187,28 @@ public class Main implements IXposedHookLoadPackage {
         }
     }
 
+    private static void loadTuning(View v) {
+        try {
+            android.content.Context c = v.getContext();
+            entryMs = Tuning.entryMs(c);
+            exitMs = Tuning.exitMs(c);
+            extraPx = Tuning.extraPx(c);
+        } catch (Throwable ignored) { }
+    }
+
+    private static void hideRow(View row) {
+        hidden = true;
+        try { row.setAlpha(0f); } catch (Throwable ignored) { }
+    }
+
+    private static void applyPendingVisibility(View r) {
+        Integer v = pendingVis;
+        pendingVis = null;
+        if (v != null) {
+            try { r.setVisibility(v.intValue()); } catch (Throwable ignored) { }
+        }
+    }
+
     private static void stop() {
         Runner old = runner;
         runner = null;
@@ -196,7 +219,9 @@ public class Main implements IXposedHookLoadPackage {
             exiting = false;
             releaseRequested = false;
             offset = 0f;
+            hidden = false;
             r.setTranslationY(baseTY);
+            applyPendingVisibility(r);
         }
     }
 
@@ -233,6 +258,8 @@ public class Main implements IXposedHookLoadPackage {
             exiting = false;
             releaseRequested = false;
             offset = 0f;
+            hidden = false;
+            applyPendingVisibility(row);
         }
     }
 
@@ -247,6 +274,7 @@ public class Main implements IXposedHookLoadPackage {
 
     private static void begin(final View row, String via) {
         try {
+            loadTuning(row);
             long now = System.nanoTime();
             if (row == active && now - startedAt < 900000000L) return;
             stop();
@@ -256,21 +284,24 @@ public class Main implements IXposedHookLoadPackage {
             float h = row.getHeight();
             remeasure = true;
             exiting = false;
-            travel = (h > 0f ? loc[1] + h : FALLBACK_TRAVEL_PX) + EXTRA_PX;
+            travel = (h > 0f ? loc[1] + h : FALLBACK_TRAVEL_PX) + extraPx;
             baseTY = row.getTranslationY();
             startedAt = now;
             offset = -travel;
+            hidden = false;
+            pendingVis = null;
             active = row;
+            row.setAlpha(1f);
             row.setTranslationY(baseTY);
 
-            final Runner r = new Runner(ENTRY_MS) {
+            final Runner r = new Runner(entryMs) {
                 @Override
                 void step(float x) {
                     if (active != row || exiting) return;
                     if (remeasure && row.getHeight() > 0) {
                         int[] l = new int[2];
                         row.getLocationOnScreen(l);
-                        travel = l[1] - offset + row.getHeight() + EXTRA_PX;
+                        travel = l[1] - offset + row.getHeight() + extraPx;
                         remeasure = false;
                     }
                     offset = -(1f - inCurve(x)) * travel;
@@ -315,6 +346,7 @@ public class Main implements IXposedHookLoadPackage {
     private static void beginExit(final View row) {
         try {
             if (row == active && exiting) return;
+            loadTuning(row);
             float f0 = 0f;
             if (row == active) {
                 // Se fue mientras todavia bajaba: continuar desde donde iba
@@ -323,7 +355,7 @@ public class Main implements IXposedHookLoadPackage {
                 int[] loc = new int[2];
                 row.getLocationOnScreen(loc);
                 float h = row.getHeight();
-                travel = (h > 0f ? loc[1] + h : FALLBACK_TRAVEL_PX) + EXTRA_PX;
+                travel = (h > 0f ? loc[1] + h : FALLBACK_TRAVEL_PX) + extraPx;
                 baseTY = row.getTranslationY();
             }
             Runner old = runner;
@@ -338,7 +370,7 @@ public class Main implements IXposedHookLoadPackage {
             offset = -start * travel;
             row.setTranslationY(baseTY);
 
-            final Runner r = new Runner(EXIT_MS) {
+            final Runner r = new Runner(exitMs) {
                 @Override
                 void step(float x) {
                     if (active != row || !exiting) return;
@@ -351,6 +383,7 @@ public class Main implements IXposedHookLoadPackage {
                     if (runner != this) return;
                     runner = null;
                     finishPending(row);
+                    hideRow(row);   // evita que la fila reaparezca un instante al soltarla
                     if (releaseRequested) {
                         releaseNow(row);
                     } else {
@@ -388,6 +421,10 @@ public class Main implements IXposedHookLoadPackage {
                 View v = (View) p.thisObject;
                 if (v != a && !isInside(v, a)) return;
                 Object[] ar = p.args;
+                if (hidden && v == a && ar != null && ar.length >= 1 && ar[0] instanceof Float) {
+                    ar[0] = Float.valueOf(0f);
+                    return;
+                }
                 if (ar != null && ar.length >= 1 && ar[0] instanceof Float) {
                     float in = ((Float) ar[0]).floatValue();
                     if (in < 1f) {
@@ -440,7 +477,8 @@ public class Main implements IXposedHookLoadPackage {
                     final View r = (View) p.thisObject;
                     trace("performRemoveAnimation(headsUp=" + a[3] + ")", r);
                     if (Boolean.TRUE.equals(a[3]) || r == active) {
-                        a[0] = Long.valueOf(scaled(EXIT_MS));
+                        loadTuning(r);
+                        a[0] = Long.valueOf(scaled(exitMs));
                         a[1] = Long.valueOf(0L);
                         final Runnable orig = (Runnable) a[6];
                         a[6] = new Runnable() {
@@ -525,10 +563,61 @@ public class Main implements IXposedHookLoadPackage {
                 });
             }
 
+            // 6) Durante la salida, SystemUI no puede ocultar ni cambiar la fila a mitad de camino
+            for (Class<?> c : new Class<?>[] {act, row}) {
+                XposedBridge.hookAllMethods(c, "setVisibility", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        if (active != null && p.thisObject == active && exiting
+                                && p.args != null && p.args.length >= 1
+                                && p.args[0] instanceof Integer
+                                && ((Integer) p.args[0]).intValue() != 0) {
+                            pendingVis = (Integer) p.args[0];
+                            p.setResult(null);
+                        }
+                    }
+                });
+            }
+
             XposedBridge.log(TAG + "hooks instalados");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "fallo al instalar hooks: " + t);
         }
+    }
+}
+EOF
+
+cat > "$W/src/com/bayron/ios18anim/Tuning.java" <<'EOF'
+package com.bayron.ios18anim;
+
+import android.content.Context;
+import android.provider.Settings;
+
+/**
+ * Ajustes opcionales sin recompilar. En Termux (con root):
+ *   su -c "settings put global ios18anim_entry_ms 600"   (duracion de la caida, 150..2000)
+ *   su -c "settings put global ios18anim_exit_ms 300"    (duracion de la salida, 100..2000)
+ *   su -c "settings put global ios18anim_extra_px 12"    (margen fuera de pantalla, 0..200)
+ * Para volver a los valores por defecto: su -c "settings delete global <nombre>"
+ */
+final class Tuning {
+    private Tuning() { }
+
+    static long entryMs(Context c) { return get(c, "ios18anim_entry_ms", 600L, 150L, 2000L); }
+
+    static long exitMs(Context c) { return get(c, "ios18anim_exit_ms", 300L, 100L, 2000L); }
+
+    static float extraPx(Context c) { return (float) get(c, "ios18anim_extra_px", 12L, 0L, 200L); }
+
+    private static long get(Context c, String key, long def, long min, long max) {
+        try {
+            String v = Settings.Global.getString(c.getContentResolver(), key);
+            if (v != null) {
+                long n = Long.parseLong(v.trim());
+                return Math.max(min, Math.min(max, n));
+            }
+        } catch (Throwable ignored) { }
+        return def;
     }
 }
 EOF
@@ -538,8 +627,8 @@ cat > "$W/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bayron.ios18anim"
-    android:versionCode="7"
-    android:versionName="7.0">
+    android:versionCode="8"
+    android:versionName="8.0">
     <application android:label="IOS18 Anim">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription"
@@ -586,9 +675,28 @@ public class ViewTreeObserver {
     public boolean isAlive() { return true; }
 }
 EOF
+  mkdir -p "$W/astubs/android/content" "$W/astubs/android/provider"
+  cat > "$W/astubs/android/content/ContentResolver.java" <<'EOF'
+package android.content;
+public class ContentResolver { }
+EOF
+  cat > "$W/astubs/android/content/Context.java" <<'EOF'
+package android.content;
+public class Context { public ContentResolver getContentResolver() { return null; } }
+EOF
+  cat > "$W/astubs/android/provider/Settings.java" <<'EOF'
+package android.provider;
+public class Settings {
+    public static class Global {
+        public static String getString(android.content.ContentResolver r, String n) { return null; }
+    }
+}
+EOF
   cat > "$W/astubs/android/view/View.java" <<'EOF'
 package android.view;
 public class View {
+    public android.content.Context getContext() { return null; }
+    public void setVisibility(int v) {}
     public void setTranslationY(float v) {}
     public float getTranslationY() { return 0f; }
     public void setAlpha(float v) {}
@@ -600,7 +708,7 @@ public class View {
 }
 EOF
   javac --release 11 -d "$W/stubcls" $(find "$W/stubs" "$W/astubs" -name '*.java')
-  javac --release 11 -cp "$W/stubcls" -d "$W/classes" "$W/src/com/bayron/ios18anim/Main.java"
+  javac --release 11 -cp "$W/stubcls" -d "$W/classes" $(find "$W/src" -name '*.java')
   echo "Sintaxis OK"
   exit 0
 fi
@@ -611,7 +719,7 @@ BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
 JAR=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)/android.jar
 
 javac --release 11 -d "$W/stubcls" $(find "$W/stubs" -name '*.java')
-javac --release 11 -cp "$JAR:$W/stubcls" -d "$W/classes" "$W/src/com/bayron/ios18anim/Main.java"
+javac --release 11 -cp "$JAR:$W/stubcls" -d "$W/classes" $(find "$W/src" -name '*.java')
 "$BT/d8" --release --min-api 34 --lib "$JAR" --output "$W/dex" \
   $(find "$W/classes" -name '*.class' -path '*com/bayron/*')
 
