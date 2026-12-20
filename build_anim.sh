@@ -168,6 +168,11 @@ public class Main implements IXposedHookLoadPackage {
     private static View pendingEnd;
     private static long startedAt;
     private static int logged;
+    // Posicion de reposo del banner (se aprende de la ultima caida completa)
+    private static float restTop = -1f;               // y en pantalla del borde superior
+    private static float restTY = Float.NaN;          // translationY de reposo
+    private static float nativeTY;                    // ultimo translationY que pidio SystemUI
+    private static float entryProg;                   // progreso (0..1) de nuestra caida
     private static boolean freezeOn = true;   // congelar la altura del banner durante la salida
     private static int frozenH;               // altura visible que se mantiene durante la salida
     /** Ultima altura visible conocida de cada fila (la de antes de que SystemUI la contraiga). */
@@ -179,6 +184,30 @@ public class Main implements IXposedHookLoadPackage {
     private static long scaled(long ms) {
         float s = ValueAnimator.getDurationScale();
         return s > 0f ? (long) (ms / s) : ms;
+    }
+
+    /** Recorrido deterministico: alto + posicion de reposo + margen (no depende de donde este la
+     *  fila justo al empezar, que variaba entre 273 y 542 px y hacia que naciera ya visible). */
+    private static float travelFor(View row) {
+        float h = row.getHeight();
+        float top = restTop;
+        if (top < 0f) {
+            float d = 2.8125f;
+            try { d = row.getContext().getResources().getDisplayMetrics().density; } catch (Throwable ignored) { }
+            top = 43f * d;
+        }
+        return (h > 0f ? h + top : FALLBACK_TRAVEL_PX) + extraPx;
+    }
+
+    private static void learnRest(View row) {
+        try {
+            int[] l = new int[2];
+            row.getLocationOnScreen(l);
+            if (row.getHeight() > 0 && l[1] >= 0 && l[1] < 700) {
+                restTop = l[1];
+                restTY = nativeTY;
+            }
+        } catch (Throwable ignored) { }
     }
 
     private static boolean isInside(View v, View root) {
@@ -310,13 +339,12 @@ public class Main implements IXposedHookLoadPackage {
             if (row == active && now - startedAt < 900000000L) return;
             stop();
 
-            int[] loc = new int[2];
-            row.getLocationOnScreen(loc);
-            float h = row.getHeight();
             remeasure = true;
             exiting = false;
-            travel = (h > 0f ? loc[1] + h : FALLBACK_TRAVEL_PX) + extraPx;
+            travel = travelFor(row);
             baseTY = row.getTranslationY();
+            nativeTY = baseTY;
+            entryProg = 0f;
             startedAt = now;
             offset = -travel;
             hidden = false;
@@ -330,18 +358,20 @@ public class Main implements IXposedHookLoadPackage {
                 void step(float x) {
                     if (active != row || exiting) return;
                     if (remeasure && row.getHeight() > 0) {
-                        int[] l = new int[2];
-                        row.getLocationOnScreen(l);
-                        travel = l[1] - offset + row.getHeight() + extraPx;
+                        travel = travelFor(row);
                         remeasure = false;
                     }
-                    offset = -(1f - inCurve(x)) * travel;
+                    entryProg = inCurve(x);
+                    offset = -(1f - entryProg) * travel;
                     row.setTranslationY(baseTY);
                 }
 
                 @Override
                 void done() {
-                    if (runner == this) stop();
+                    if (runner == this) {
+                        learnRest(row);
+                        stop();
+                    }
                 }
             };
             runner = r;
@@ -611,8 +641,19 @@ public class Main implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
                     if (p.thisObject == active) {
-                        if (!exiting) baseTY = ((Float) p.args[0]).floatValue();
-                        p.args[0] = Float.valueOf(baseTY + offset);
+                        if (!exiting) {
+                            nativeTY = ((Float) p.args[0]).floatValue();
+                            baseTY = nativeTY;
+                            float b = nativeTY;
+                            // Durante la caida se ignora el movimiento propio de SystemUI: se parte de
+                            // la posicion de reposo aprendida y se acaba en la que pida SystemUI.
+                            if (runner != null && !Float.isNaN(restTY)) {
+                                b = restTY + (nativeTY - restTY) * entryProg;
+                            }
+                            p.args[0] = Float.valueOf(b + offset);
+                        } else {
+                            p.args[0] = Float.valueOf(baseTY + offset);
+                        }
                     }
                 }
             });
@@ -729,8 +770,8 @@ cat > "$W/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bayron.ios18anim"
-    android:versionCode="11"
-    android:versionName="11.0">
+    android:versionCode="12"
+    android:versionName="12.0">
     <application android:label="IOS18 Anim">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription"
@@ -777,14 +818,25 @@ public class ViewTreeObserver {
     public boolean isAlive() { return true; }
 }
 EOF
-  mkdir -p "$W/astubs/android/content" "$W/astubs/android/provider"
+  mkdir -p "$W/astubs/android/content/res" "$W/astubs/android/util" "$W/astubs/android/provider"
   cat > "$W/astubs/android/content/ContentResolver.java" <<'EOF'
 package android.content;
 public class ContentResolver { }
 EOF
   cat > "$W/astubs/android/content/Context.java" <<'EOF'
 package android.content;
-public class Context { public ContentResolver getContentResolver() { return null; } }
+public class Context {
+    public ContentResolver getContentResolver() { return null; }
+    public android.content.res.Resources getResources() { return null; }
+}
+EOF
+  cat > "$W/astubs/android/content/res/Resources.java" <<'EOF'
+package android.content.res;
+public class Resources { public android.util.DisplayMetrics getDisplayMetrics() { return null; } }
+EOF
+  cat > "$W/astubs/android/util/DisplayMetrics.java" <<'EOF'
+package android.util;
+public class DisplayMetrics { public float density; }
 EOF
   cat > "$W/astubs/android/provider/Settings.java" <<'EOF'
 package android.provider;
