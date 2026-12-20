@@ -90,8 +90,8 @@ public class Main implements IXposedHookLoadPackage {
     private static float extraPx = 12f;
 
     // x(t) = 1 - e^(-W t) (1 + (W - V0) t), t en segundos
-    private static final double SPRING_W = 12.4;
-    private static final double SPRING_V0 = 2.5;
+    private static final double SPRING_W = 12.5;
+    private static final double SPRING_V0 = 1.0;
 
     private static double spring(double t) {
         return 1.0 - Math.exp(-SPRING_W * t) * (1.0 + (SPRING_W - SPRING_V0) * t);
@@ -156,6 +156,8 @@ public class Main implements IXposedHookLoadPackage {
     private static boolean releaseRequested;
     private static boolean blurSkipped;
     private static boolean bypass;
+    private static View linger;
+    private static float lingerTY;
     private static boolean hidden;        // fila ya fuera de pantalla: mantenerla invisible
     private static Integer pendingVis;    // visibilidad que SystemUI quiso poner durante la salida
     private static View pendingEnd;
@@ -196,6 +198,14 @@ public class Main implements IXposedHookLoadPackage {
         } catch (Throwable ignored) { }
     }
 
+    /** iOS ensancha el banner (~91% -> 100%) mientras cae; deficit = 1 - escalaX. */
+    private static void setDeficit(View row, float d) {
+        try {
+            row.setPivotX(row.getWidth() / 2f);
+            row.setScaleX(1f - d);
+        } catch (Throwable ignored) { }
+    }
+
     private static void hideRow(View row) {
         hidden = true;
         try { row.setAlpha(0f); } catch (Throwable ignored) { }
@@ -220,6 +230,7 @@ public class Main implements IXposedHookLoadPackage {
             releaseRequested = false;
             offset = 0f;
             hidden = false;
+            setDeficit(r, 0f);
             r.setTranslationY(baseTY);
             applyPendingVisibility(r);
         }
@@ -254,6 +265,21 @@ public class Main implements IXposedHookLoadPackage {
             }
         }
         if (active == row && exiting && runner == null) {
+            // la fila queda invisible y fuera de pantalla un rato (evita que reaparezca encogida)
+            linger = row;
+            lingerTY = baseTY + offset;
+            try { row.setAlpha(0f); row.setTranslationY(lingerTY); } catch (Throwable ignored) { }
+            final View lr = row;
+            try {
+                lr.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (linger == lr) {
+                            linger = null;
+                            try { setDeficit(lr, 0f); lr.setAlpha(1f); lr.setTranslationY(baseTY); } catch (Throwable ignored) { }
+                        }
+                    }
+                }, 1500L);
+            } catch (Throwable ignored) { }
             active = null;
             exiting = false;
             releaseRequested = false;
@@ -275,6 +301,7 @@ public class Main implements IXposedHookLoadPackage {
     private static void begin(final View row, String via) {
         try {
             loadTuning(row);
+            if (linger == row) linger = null;
             long now = System.nanoTime();
             if (row == active && now - startedAt < 900000000L) return;
             stop();
@@ -306,6 +333,7 @@ public class Main implements IXposedHookLoadPackage {
                     }
                     offset = -(1f - inCurve(x)) * travel;
                     row.setTranslationY(baseTY);
+                    setDeficit(row, (float) (0.09 * Math.exp(-6.2 * x * SHAPE_S)));
                 }
 
                 @Override
@@ -376,6 +404,7 @@ public class Main implements IXposedHookLoadPackage {
                     if (active != row || !exiting) return;
                     offset = -(start + (1f - start) * outCurve(x)) * travel;
                     row.setTranslationY(baseTY);
+                    setDeficit(row, 0.09f * (start + (1f - start) * outCurve(x)));
                 }
 
                 @Override
@@ -537,6 +566,18 @@ public class Main implements IXposedHookLoadPackage {
                 }
             });
             XposedBridge.hookAllMethods(View.class, "setAlpha", forceArg("View.setAlpha"));
+            XposedBridge.hookAllMethods(View.class, "setAlpha", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (linger != null && p.thisObject == linger && p.args.length >= 1
+                            && p.args[0] instanceof Float) p.args[0] = Float.valueOf(0f);
+                }
+            });
+            XposedBridge.hookAllMethods(View.class, "setTranslationY", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (linger != null && p.thisObject == linger && p.args.length >= 1
+                            && p.args[0] instanceof Float) p.args[0] = Float.valueOf(lingerTY);
+                }
+            });
 
             // 5) Fondo borroso y alfa propios de One UI
             Class<?> act = XposedHelpers.findClass(ACT, lpp.classLoader);
@@ -627,8 +668,8 @@ cat > "$W/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bayron.ios18anim"
-    android:versionCode="8"
-    android:versionName="8.0">
+    android:versionCode="10"
+    android:versionName="10.0">
     <application android:label="IOS18 Anim">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription"
@@ -697,6 +738,9 @@ package android.view;
 public class View {
     public android.content.Context getContext() { return null; }
     public void setVisibility(int v) {}
+    public void setPivotX(float v) {}
+    public void setScaleX(float v) {}
+    public int getWidth() { return 0; }
     public void setTranslationY(float v) {}
     public float getTranslationY() { return 0f; }
     public void setAlpha(float v) {}
