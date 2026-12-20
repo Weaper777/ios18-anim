@@ -61,6 +61,7 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -144,6 +145,32 @@ public class Main implements IXposedHookLoadPackage {
     private static View pendingEnd;   // setHeadsUpAnimatingAway(false) aplazado hasta terminar la salida
     private static boolean bypass;
 
+    private static boolean blurSkipped;
+    private static final java.util.HashSet<String> FORCED_SEEN = new java.util.HashSet<String>();
+
+    /** Fuerza a 1 el primer argumento (alfa) mientras dura nuestra animacion. */
+    private static XC_MethodHook forceArg(final String tag) {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                View a = active;
+                if (a == null || !(p.thisObject instanceof View)) return;
+                View v = (View) p.thisObject;
+                if (v != a && !isInside(v, a)) return;
+                Object[] ar = p.args;
+                if (ar != null && ar.length >= 1 && ar[0] instanceof Float) {
+                    float in = ((Float) ar[0]).floatValue();
+                    if (in < 1f) {
+                        if (FORCED_SEEN.size() < 25 && FORCED_SEEN.add(tag)) {
+                            XposedBridge.log(TAG + "sin desvanecido: " + tag + " " + in + " -> 1");
+                        }
+                        ar[0] = Float.valueOf(1f);
+                    }
+                }
+            }
+        };
+    }
+
     private static boolean isHeadsUp(Object row) {
         try {
             return Boolean.TRUE.equals(XposedHelpers.callMethod(row, "isHeadsUpState"));
@@ -182,6 +209,17 @@ public class Main implements IXposedHookLoadPackage {
     /** Suelta la fila sin moverla (la salida termino y SystemUI la oculta o la recoloca). */
     private static void release(View row) {
         finishPending(row);
+        if (blurSkipped) {
+            blurSkipped = false;
+            try {
+                bypass = true;
+                XposedHelpers.callMethod(row, "removeBlur");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "removeBlur: " + t);
+            } finally {
+                bypass = false;
+            }
+        }
         if (active == row && exiting) {
             active = null;
             exiting = false;
@@ -291,7 +329,27 @@ public class Main implements IXposedHookLoadPackage {
                 }
             });
             anim = va;
-            va.start();
+            // El reloj arranca en el primer cuadro que se dibuja (antes la fila aun no se veia)
+            final boolean[] started = {false};
+            final Runnable go = new Runnable() {
+                @Override
+                public void run() {
+                    if (!started[0] && anim == va && active == row) {
+                        started[0] = true;
+                        va.start();
+                    }
+                }
+            };
+            row.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                @Override
+                public boolean onPreDraw() {
+                    ViewTreeObserver o = row.getViewTreeObserver();
+                    if (o.isAlive()) o.removeOnPreDrawListener(this);
+                    go.run();
+                    return true;
+                }
+            });
+            row.postDelayed(go, 160L);
             XposedBridge.log(TAG + "caida iniciada via " + via + " (recorrido " + (int) travel + " px)");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "error al iniciar: " + t);
@@ -423,6 +481,33 @@ public class Main implements IXposedHookLoadPackage {
                 }
             });
 
+            // 4) Fondo borroso y alfa propios de One UI (dibujan el fondo con su propio desvanecido)
+            Class<?> act = XposedHelpers.findClass(
+                    "com.android.systemui.statusbar.notification.row.ActivatableNotificationView",
+                    lpp.classLoader);
+            String[] setters = {"setAlpha", "updateBlurDrawableAlpha", "setBlurAlphaFromParent",
+                    "setContentAlpha$1", "setContentAlpha", "updateInsignificantAlpha"};
+            for (Class<?> c : new Class<?>[] {act, row}) {
+                for (String m : setters) {
+                    XposedBridge.hookAllMethods(c, m, forceArg(c.getSimpleName() + "." + m));
+                }
+                XposedBridge.hookAllMethods(c, "getAlphaResult", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        if (active != null && p.thisObject == active) p.setResult(Float.valueOf(1f));
+                    }
+                });
+                XposedBridge.hookAllMethods(c, "removeBlur", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        if (!bypass && active != null && p.thisObject == active) {
+                            blurSkipped = true;
+                            p.setResult(null);
+                        }
+                    }
+                });
+            }
+
             XposedBridge.log(TAG + "hooks instalados");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "fallo al instalar hooks: " + t);
@@ -436,8 +521,8 @@ cat > "$W/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bayron.ios18anim"
-    android:versionCode="4"
-    android:versionName="4.0">
+    android:versionCode="5"
+    android:versionName="5.0">
     <application android:label="IOS18 Anim">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription"
@@ -504,7 +589,17 @@ public class View {
     public int getHeight() { return 0; }
     public void getLocationOnScreen(int[] l) {}
     public Object getParent() { return null; }
+    public ViewTreeObserver getViewTreeObserver() { return new ViewTreeObserver(); }
     public boolean postDelayed(Runnable r, long d) { return true; }
+}
+EOF
+  cat > "$W/astubs/android/view/ViewTreeObserver.java" <<'EOF'
+package android.view;
+public class ViewTreeObserver {
+    public interface OnPreDrawListener { boolean onPreDraw(); }
+    public void addOnPreDrawListener(OnPreDrawListener l) {}
+    public void removeOnPreDrawListener(OnPreDrawListener l) {}
+    public boolean isAlive() { return true; }
 }
 EOF
   javac --release 11 -d "$W/stubcls" $(find "$W/stubs" "$W/astubs" -name '*.java')
